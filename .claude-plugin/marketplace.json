@@ -1,0 +1,11 @@
+{
+  "name": "bnashsandbox",
+  "owner": {"name": "bnashsandbox"},
+  "plugins": [
+    {
+      "name": "guardrails-lite",
+      "source": "./",
+      "description": "3 hooks that block rm -rf on your home folder, force-push to main, and leaked keys."
+    }
+  ]
+}

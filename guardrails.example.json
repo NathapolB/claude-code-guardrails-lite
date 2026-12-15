@@ -1,0 +1,7 @@
+{
+  "disabled": [],
+  "protected_paths": ["migrations/**", "infra/prod/**"],
+  "protected_branches": ["main", "master", "production", "prod"],
+  "prod_commands": [],
+  "allow_window_minutes": 15
+}
