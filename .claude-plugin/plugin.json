@@ -1,7 +1,7 @@
 {
   "name": "guardrails-lite",
   "description": "3 hooks that block rm -rf on your home folder, force-push to main, and leaked keys.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": {"name": "bnashsandbox", "url": "https://bnashsandbox.gumroad.com"},
   "homepage": "https://github.com/NathapolB/claude-code-guardrails-lite",
   "repository": "https://github.com/NathapolB/claude-code-guardrails-lite",

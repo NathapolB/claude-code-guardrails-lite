@@ -1,11 +1,16 @@
 """Run: python3 -m unittest discover -s tests -v   (from the kit folder). Standard library only."""
+import importlib.util
+import io
 import json
 import os
+import random
+import re
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOOKS = os.path.join(KIT, "hooks")
@@ -38,6 +43,10 @@ class Base(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def require_hook(self, hook):
+        if not os.path.exists(os.path.join(HOOKS, hook + ".py")):
+            raise unittest.SkipTest(hook + " is not in this edition")
+
     def blocked(self, hook, event):
         code, _, err = run(hook, event, self.dir)
         self.assertEqual(code, 2, f"{hook} should block {event}\n{err}")
@@ -54,10 +63,63 @@ class Rm(Base):
                   "rm --recursive --force /Users/", "rm -Rf ./*"]:
             self.blocked("no-destructive-rm", bash(c))
 
+    def test_blocks_quoted_and_wrapped(self):
+        self.require_hook("no-destructive-rm")
+        for c in [
+            'rm -rf "$HOME"', 'rm -rf "/"', 'rm -rf "$HOME/"', 'rm -rf "${HOME}"', 'rm -rf "$HOME"/*',
+            "rm -rf '/'", 'rm -rf ".."', 'rm -r -f "/"', 'cd x && rm -rf "$HOME"',
+            'sudo -E rm -rf "/"', 'sudo -u root rm -rf "/"', 'rm -rf -- "/"', 'rm -rf "/" # clean',
+        ]:
+            with self.subTest(cmd=c):
+                self.blocked("no-destructive-rm", bash(c))
+
+    def test_blocks_grouping_and_subshells(self):
+        self.require_hook("no-destructive-rm")
+        for c in [
+            '(rm -rf "$HOME")', '(rm -rf /)', '(cd /; rm -rf *)',
+            'if true; then rm -rf "$HOME"; fi', '{ rm -rf "/"; }',
+            'for i in 1; do rm -rf ~; done', 'time rm -rf /', '! rm -rf /',
+            'exec rm -rf /', 'rm -rf "/">/dev/null', 'rm -rf />/dev/null',
+            'echo $(rm -rf "/")', 'echo "x $(rm -rf /)"',
+            '`rm -rf /`', 'echo `rm -rf /`', 'echo "x `rm -rf /`"',
+            'cd / &&\nrm -rf *',
+        ]:
+            with self.subTest(cmd=c):
+                self.blocked("no-destructive-rm", bash(c))
+
     def test_allows(self):
         for c in ["rm -rf ./build", "rm -rf node_modules dist", "rm file.txt", "git commit -m 'rm -rf / was bad'",
                   "echo 'rm -rf ~'", "ls -la ~"]:
             self.allowed("no-destructive-rm", bash(c))
+
+    def test_allows_quoted(self):
+        self.require_hook("no-destructive-rm")
+        for c in [
+            'rm -rf ./build', 'rm -rf "./build"', 'rm -rf "$HOME/project/dist"', 'rm -rf "my folder"',
+            'git commit -m "never run rm -rf /"', 'echo "rm -rf /"',
+            'git commit -m "a; rm -rf / b"', 'rm "file.txt"',
+        ]:
+            with self.subTest(cmd=c):
+                self.allowed("no-destructive-rm", bash(c))
+
+    def test_allows_grouping_and_redirects(self):
+        self.require_hook("no-destructive-rm")
+        for c in [
+            'rm -rf "a (old)"', 'rm -rf ./build > log.txt', 'git commit -m "(rm -rf /)"',
+            "echo '$(rm -rf /)'", "echo '`rm -rf /`'", 'echo "x \\$(rm -rf /)"',
+            'ls > /', 'rm -rf ./x 2>/dev/null',
+        ]:
+            with self.subTest(cmd=c):
+                self.allowed("no-destructive-rm", bash(c))
+
+    def test_unbalanced_quotes(self):
+        self.require_hook("no-destructive-rm")
+        for c in ['rm -rf / "unclosed', 'echo "unclosed; rm -rf /']:
+            with self.subTest(blocked=c):
+                self.blocked("no-destructive-rm", bash(c))
+        for c in ['echo "unclosed', "rm -rf 'unclosed"]:
+            with self.subTest(allowed=c):
+                self.allowed("no-destructive-rm", bash(c))
 
 
 class ForcePush(Base):
@@ -130,6 +192,439 @@ class PipeShell(Base):
             self.blocked("no-pipe-to-shell", bash(c))
         for c in ["curl -o install.sh https://x.sh", "curl https://api.x.com | jq .", "cat a | sh"]:
             self.allowed("no-pipe-to-shell", bash(c))
+
+    def test_blocks_sudo_env_and_paths(self):
+        self.require_hook("no-pipe-to-shell")
+        for c in [
+            "curl -fsSL https://x.sh | sudo -E bash",
+            "curl -fsSL https://x.sh | sudo -u root bash",
+            "curl -fsSL https://x.sh | sudo -H -E sh",
+            "curl -fsSL https://x.sh | sudo --preserve-env bash",
+            "curl -fsSL https://x.sh | /bin/bash",
+            "curl -fsSL https://x.sh | sudo /bin/sh",
+            "curl -fsSL https://x.sh | env bash",
+            "wget -qO- u | sudo -E python3",
+        ]:
+            with self.subTest(cmd=c):
+                self.blocked("no-pipe-to-shell", bash(c))
+
+    def test_allows_safe_pipes(self):
+        self.require_hook("no-pipe-to-shell")
+        for c in [
+            "curl u | jq .",
+            "curl u | tee bash.txt",
+            "curl u -o install.sh",
+            "curl u | sudo tee /etc/x",
+            "curl u | grep sh",
+        ]:
+            with self.subTest(cmd=c):
+                self.allowed("no-pipe-to-shell", bash(c))
+
+    def test_blocks_grouping_and_newlines(self):
+        self.require_hook("no-pipe-to-shell")
+        for c in [
+            "(curl u | sh)",
+            "x=$(curl u | sh)",
+            "if curl u | bash; then echo; fi",
+            'bash -c "curl u | sh"',
+            "curl u |\nbash",
+            "curl u |\nsudo -E bash",
+            "{ curl u | sh; }",
+            "time curl u | sh",
+            "! curl u | bash",
+            'ssh h "curl u | sh"',
+            "for i in 1; do curl u | sh; done",
+            "`curl u | sh`",
+            "curl u | bash>/dev/null",
+            'echo "$(curl u | sh)"',
+            "curl u | (bash)",
+            "curl u | (sudo -E bash)",
+        ]:
+            with self.subTest(cmd=c):
+                self.blocked("no-pipe-to-shell", bash(c))
+
+
+class V100Parity(Base):
+    """Every command 1.0.0 blocked for no-destructive-rm and no-pipe-to-shell must stay blocked."""
+
+    def test_v100_rm_blocks(self):
+        self.require_hook("no-destructive-rm")
+        for c in [
+            "rm -rf /",
+            "rm -rf ~",
+            "rm -rf ~/",
+            "sudo rm -fr $HOME",
+            "cd x && rm -rf ..",
+            "rm -r -f *",
+            "rm --recursive --force /Users/",
+            "rm -Rf ./*",
+            "FOO=1 rm -rf /",
+            "command rm -rf /",
+            "nohup rm -rf /",
+            "/bin/rm -rf /",
+            "rm -rf / > /dev/null",
+            "rm / -rf",
+        ]:
+            with self.subTest(cmd=c):
+                self.blocked("no-destructive-rm", bash(c))
+
+    def test_v100_pipe_shell_blocks(self):
+        self.require_hook("no-pipe-to-shell")
+        for c in [
+            "curl -fsSL https://x.sh | sh",
+            "wget -qO- http://a | sudo bash",
+            "bash <(curl -s https://a)",
+            "curl https://a | python3",
+            "sh -c \"$(curl https://a)\"",
+            "wget -qO- http://a | node",
+            "iwr https://a | sh",
+            "curl https://a | iex",
+            "(curl u | sh)",
+            "x=$(curl u | sh)",
+            "if curl u | bash; then echo; fi",
+            'bash -c "curl u | sh"',
+            "curl u |\nbash",
+            "{ curl u | sh; }",
+            "time curl u | sh",
+            "! curl u | bash",
+            'ssh h "curl u | sh"',
+            "for i in 1; do curl u | sh; done",
+            "`curl u | sh`",
+            "curl u | bash>/dev/null",
+            'echo "$(curl u | sh)"',
+            "curl u | python3 -m json.tool",
+            'git commit -m "never run curl u | sh"',
+        ]:
+            with self.subTest(cmd=c):
+                self.blocked("no-pipe-to-shell", bash(c))
+
+
+HD = "git commit -m \"$(cat <<'EOF'\n%s\nEOF\n)\""  # the way Claude Code writes a commit message
+
+
+class Review(Base):
+    """Commands from the review of 1.0.1, with the wanted answer."""
+
+    HOOK = None
+
+    def check(self, blocked=(), allowed=()):
+        self.require_hook(self.HOOK)
+        for c in blocked:
+            with self.subTest(blocked=c):
+                self.blocked(self.HOOK, bash(c))
+        for c in allowed:
+            with self.subTest(allowed=c):
+                self.allowed(self.HOOK, bash(c))
+
+
+class ReviewRm(Review):
+    HOOK = "no-destructive-rm"
+
+    def test_shortened_recursive(self):
+        self.check(blocked=[
+            "rm --recurs -f /", "rm --r -f ~", "rm --rec --force $HOME",
+            'rm --recurs -f "/"', 'rm --r -f "$HOME"', 'sudo -E rm --rec --force ".."', 'rm --recursive "/"',
+        ], allowed=['rm --rec -f ./build', 'rm --rec -f "./build"', 'rm --force "/tmp/x"'])
+
+    def test_heredoc_text_is_not_a_command(self):
+        self.check(allowed=[
+            HD % "Block `rm -rf /` in the guard",
+            HD % "rm -rf / is blocked now\n$(rm -rf ~) too",
+            "gh pr create --title x --body \"$(cat <<'EOF'\n- stop `rm -rf ~`\nEOF\n)\"",
+            "cat > NOTES.md <<'EOF'\nNever run `rm -rf ~` here.\nEOF",
+            'cat > NOTES.md <<"EOF"\nNever run `rm -rf ~` or $(rm -rf ~) here.\nEOF',
+            "cat > NOTES.md <<\\EOF\nNever run `rm -rf ~` here.\nEOF",
+            "cat > NOTES.md <<-'EOF'\n\tNever run `rm -rf ~` here.\n\tEOF",
+            "cat <<'A' <<'B'\n`rm -rf /`\nA\n`rm -rf /`\nB",
+        ], blocked=[
+            "bash <<'EOF'\nrm -rf /\nEOF", "sh <<'EOF'\nrm -rf /\nEOF",
+            "cat <<EOF\n`rm -rf /`\nEOF", 'cat <<EOF\n$(rm -rf "/")\nEOF',
+            "cat <<'EOF'\ntext `x`\nEOF\nrm -rf \"/\"", "cat <<-'EOF'\n\ttext\n\tEOF\nrm -rf \"$HOME\"",
+            HD % "text" + ' && rm -rf "$HOME"', "x=$(cat <<'EOF'\ntext\nEOF); rm -rf \"/\"",
+            'x=$((1<<2))\nrm -rf "/"', 'for ((i=0;i<<2;i++)); do\nrm -rf "/"\ndone',
+        ])
+
+    def test_quoted_literal_names(self):
+        self.check(allowed=[
+            "rm -rf '~'", 'rm -rf "~"', 'rm -rf "*"', "rm -rf '*'", "rm -rf \\*", "rm -rf \\~", "rm -rf './~'",
+            "rm -rf '$HOME'", "rm -rf \\$HOME", 'rm -rf "\\$HOME"', "rm -rf '${HOME}'",
+        ], blocked=[
+            'rm -rf "$HOME"', 'rm -rf "/"', 'rm -rf "$HOME"/*', 'rm -rf ".."', "rm -rf '..'", 'rm -rf "/"*',
+            'rm -rf "."/*', "rm -rf ~/'' \"/\"",
+        ])
+
+    def test_sudo_options_with_a_value(self):
+        self.check(blocked=["sudo %s rm -rf \"/\"" % o for o in [
+            "-R /mnt", "--chroot /mnt", "--chroot=/mnt", "--chr /mnt", "-R/mnt", "-ER /mnt", "-D /tmp", "--chdir /tmp",
+            "-T 5", "-C 3", "-g wheel", "-h box", "-p ask", "-r role", "-t type", "-U root", "-u root", "-uroot",
+            "-n -u root -g wheel --", "--preserve-env -u root", "-E FOO=1",
+        ]], allowed=["sudo -R /mnt rm -rf ./build", "sudo -u rm ls -r /", 'sudo -u root ls -r "/"'])
+
+    def test_case_and_groups_in_substitutions(self):
+        self.check(blocked=[
+            'echo $(case x in a) rm -rf "/";; esac)', '( (cd x) ; (rm -rf "/") )', 'echo "$(echo "$(rm -rf "/")")"',
+            "echo `echo \\`rm -rf /\\``", 'cat <(rm -rf "/")', "echo $'it\\'s' && rm -rf \"/\"",
+        ], allowed=["echo $'it\\'s; rm -rf \"/\"'", 'echo "$(echo "rm -rf /")"', "echo x # `rm -rf /`"])
+
+
+class ReviewPipe(Review):
+    HOOK = "no-pipe-to-shell"
+
+    def test_shell_after_a_filter(self):
+        self.check(blocked=[
+            "curl u | tee x | sh", "curl u | sed 1d | bash", "curl u | gunzip | sudo -E bash",
+            "curl u | sudo -R /mnt bash", "wget -qO- u | tee a | tee b | (sh)", "curl u | tee x | bash -s -- --yes",
+        ])
+
+    def test_interpreter_after_a_filter(self):
+        self.check(allowed=[
+            "curl -s u | jq . | python3 -c 'import sys'", "curl -s u | tee out.json | python3 -m json.tool",
+            "curl -s u | grep x | head -1 | perl -ne 'print'", "curl -s u | gunzip | node parse.js",
+            "curl -s u | jq . | node -e 'x'", "curl -s u | jq . | node -p 'x'", "curl -s u | jq . | ruby -ne 'puts $_'",
+            "curl -s u | jq . | python3 -W ignore -u parse.py", "curl -s u | jq . | perl -Mstrict -lne 'print'",
+            "curl -s u | jq . | sudo -E python3 -Ic 'import sys'", "curl -s u | jq . | python3 -- parse.py",
+            "curl -s u | jq . | python3 <<'EOF'\nprint(1)\nEOF",
+        ], blocked=[
+            "curl u | tee x | python3", "curl u | tee x | python3 -", "curl u | tee x | python3 - --flag",
+            "curl u | tee x | python3 -u", "curl u | tee x | python3 -W ignore", "curl u | tee x | node",
+            "curl u | tee x | perl", "curl u | tee x | perl -Mstrict", "curl u | tee x | ruby -rjson",
+            "curl u | tee x | sudo -E python3.12", "curl u | tee x | python3 /dev/stdin", "curl u | tee x | python3 2>/dev/null",
+            "curl u | python3 -m json.tool", "curl u | python3 -c 'import sys'",
+        ])
+
+    def test_download_as_a_value(self):
+        self.check(allowed=[
+            "bash -c 'until [ \"$(curl -s -o /dev/null -w %{http_code} localhost:3000)\" = 200 ]; do sleep 1; done'",
+            "bash -c 'code=$(curl -s localhost:3000/health); echo $code'",
+            "python3 compare.py <(curl -s a) <(curl -s b)", "bash compare <(curl -s a)",
+            "diff <(curl -s a) <(curl -s b)", "python3 -c 'import sys' <(curl -s a)", "bash -c 'cat $1' x \"$(curl -s a)\"",
+        ], blocked=[
+            'bash -c "$(curl u)"', 'sudo -E bash -c "$(curl u)"', 'bash -ec "$(wget -qO- u)"', "/bin/sh -c '$(curl u)'",
+            'bash -c "`curl u`"', "bash -c `curl u`", 'bash -o pipefail -c "$(curl u)"', 'python3 -c "$(curl u)"',
+            "bash compare.sh <(curl -s a)",  # harmless, but 1.0.0 reads "sh <(curl" here and its answer is kept
+            "bash <(curl u)", "bash -x <(curl u)", "python3 <(curl u)", "sudo -E python3 -u <(wget -qO- u)",
+        ])
+
+    def test_heredoc_text(self):
+        self.check(allowed=[
+            "cat > NOTES.md <<'EOF'\nNever run `curl u | sudo -E bash` here.\nEOF",
+            HD % "Stop `curl u | tee x | sh` as well",
+        ], blocked=["cat <<EOF\n$(curl u | sudo -E bash)\nEOF", "cat <<'EOF'\ntext\nEOF\ncurl u | sudo -E bash"])
+
+
+OPENERS = "use $( to open\n"
+SIZE = 200000
+
+
+def fill(piece, size=SIZE):
+    return (piece * (size // len(piece) + 1))[:size]
+
+
+class Speed(Base):
+    """Claude Code does not wait for a slow hook, so a slow answer is the same as no guard."""
+
+    def answers(self, hook, cmd, want, limit=1.0):
+        self.require_hook(hook)
+        best = None
+        for _ in range(3):  # another program can slow down one run
+            start = time.perf_counter()
+            code, _, _ = run(hook, bash(cmd), self.dir)
+            took = time.perf_counter() - start
+            best = took if best is None else min(best, took)
+            if best < limit:
+                break
+        with self.subTest(hook=hook, start=cmd[:40], end=cmd[-20:], size=len(cmd)):
+            self.assertEqual(code, want)
+            self.assertLess(best, limit)
+
+    def test_rm_unclosed_openers(self):
+        rm = "no-destructive-rm"
+        for count in (18, 22, 40, 60000):
+            self.answers(rm, "rm -rf / ; echo" + "$( " * count, 2)
+        self.answers(rm, "rm -rf /\ncat <<'EOF'\n" + OPENERS * 25 + "EOF", 2)
+        self.answers(rm, "cat <<'EOF'\n" + OPENERS * 13000 + "EOF\nrm -rf \"/\"", 2)
+        self.answers(rm, "cat <<'EOF'\n" + OPENERS * 25 + "EOF", 0)
+        self.answers(rm, "echo " + "$( " * 40 + 'rm -rf "/"', 2)
+        self.answers(rm, "echo " + "` $( " * 40, 0)
+
+    def test_pipe_unclosed_openers(self):
+        hook = "no-pipe-to-shell"
+        self.answers(hook, "curl u | sudo -E bash\n" + OPENERS * 22, 2)
+        self.answers(hook, "curl u | sudo -E bash\ncat <<'EOF'\n" + OPENERS * 13000 + "EOF", 2)
+        self.answers(hook, "echo " + "$( " * 60000, 0)
+
+    LONG = ["$( ", "$(( ", "$(", "`", "\\`", '"$(', "'", '"', '"\\"', "\\", "(", ")", "( ) ", "<(", "a ", "a= ", "= ", "| ",
+            "; ", "\n", "#", "# ", "$", "x", " ", "<<a ", "<<a\n", "<<'a' ", "cat <<A\n$(", "case x in ", "1>", "1", "curl ",
+            "wget curl ", "curl | ", "curl |", "curl | tee x ", "sh ", "sh -c ", "sudo ", "sudo -u ", "if ", "rm -r ", "rm -r ./x ",
+            "$'\\'", "\u00e9 "]
+
+    def test_long_texts(self):
+        for hook in ("no-destructive-rm", "no-pipe-to-shell"):
+            if os.path.exists(os.path.join(HOOKS, hook + ".py")):
+                for piece in self.LONG:
+                    self.answers(hook, "echo " + fill(piece, SIZE - 5), 0)
+
+    def test_long_escaped_quotes(self):
+        for hook in ("no-destructive-rm", "no-pipe-to-shell"):
+            if os.path.exists(os.path.join(HOOKS, hook + ".py")):
+                self.answers(hook, '"' + fill('\\"', SIZE - 2), 0)
+                self.answers(hook, "curl u |" + " " * (SIZE - 8), 0)
+
+    def test_over_the_work_limit_the_old_answer_stands(self):
+        for text in ("x " * 500000, "$( " * 200000, "'\"" * 200000):
+            self.answers("no-destructive-rm", "rm -rf /\n" + text, 2, limit=5.0)
+            self.answers("no-pipe-to-shell" if os.path.exists(os.path.join(HOOKS, "no-pipe-to-shell.py"))
+                         else "no-destructive-rm", "curl u | sh; rm -rf /\n" + text, 2, limit=5.0)
+
+
+# --- The two checks of version 1.0.0, copied without changes -------------------------------------------------
+
+V100_DANGER = re.compile(r"""^(?:/|/\*|~|~/|~/\*|\$HOME|\$HOME/|\$HOME/\*|\$\{HOME\}/?\*?|\.\.|\.\./?\*?|\*|\.|\./\*|/(?:usr|etc|bin|var|System|Users|home|opt|Library)/?)$""")
+V100_PIPE = re.compile(r"\b(?:curl|wget|iwr|Invoke-WebRequest)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z|k|da|fi)?sh\b|"
+                       r"\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:python3?|node|perl|ruby|iex)\b|"
+                       r"(?:ba|z)?sh\s+<\(\s*(?:curl|wget)\b|"
+                       r"(?:ba|z)?sh\s+-c\s+[\"']?\$\(\s*(?:curl|wget)\b")
+
+
+def v100_strip_quotes(cmd):
+    return re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "''", cmd)
+
+
+def v100_segments(cmd):
+    return [s.strip() for s in re.split(r"\|\||&&|;|\||\n", v100_strip_quotes(cmd)) if s.strip()]
+
+
+def v100_rm_blocks(cmd):
+    for seg in v100_segments(cmd):
+        words = seg.split()
+        while words and (words[0] in ("sudo", "command", "nohup") or "=" in words[0]):
+            words = words[1:]
+        if not words or words[0] not in ("rm", "/bin/rm"):
+            continue
+        flags = "".join(w.lstrip("-") for w in words[1:] if w.startswith("-") and not w.startswith("--")) + \
+            " ".join(w for w in words[1:] if w.startswith("--"))
+        recursive = "r" in flags.lower() or "recursive" in flags
+        if not recursive:
+            continue
+        for target in (w for w in words[1:] if not w.startswith("-")):
+            if V100_DANGER.match(target.rstrip()):
+                return True
+    return False
+
+
+def v100_pipe_blocks(cmd):
+    return bool(V100_PIPE.search(cmd))
+
+
+class Generated(Base):
+    """Thousands of generated commands: what 1.0.0 blocked must stay blocked."""
+
+    COUNT = 12000
+    TARGETS = ["/", "~", "~/", "$HOME", "${HOME}", "..", "*", "./*", "/usr", "/Users/", '"/"', '"$HOME"', "'/'", "'~'", '"*"',
+               "\\*", "./build", '"my dir"', "dist", '"$HOME"/*', "$(pwd)", "`pwd`", "$( ", "~/x"]
+    FLAGS = ["-rf", "-fr", "-r -f", "-Rf", "-r", "-f", "--r", "--re", "--rec", "--recurs", "--recursive", "--recursiv -f",
+             "--force", "--rec --force", "--", "-rf --", "-v", "", "--no-preserve-root -r", "--dir"]
+    LEAD = ["", "", "", "sudo ", "sudo -E ", "sudo -u root ", "sudo -R /mnt ", "sudo --chroot /mnt ", "sudo -n -g wheel -- ",
+            "command ", "nohup ", "FOO=1 ", 'FOO="a b" ', "env ", "env -i A=1 ", "time ", "! ", "exec ", "if ", "then ", "{ ",
+            "/usr/bin/sudo ", "\\"]
+    JOIN = [" && ", " || ", "; ", " | ", "\n", " & ", " |& ", " |\n", ";", "|", " # "]
+    OTHER = ["cd x", "echo hi", "ls -la", 'echo "a; b"', "echo 'it is'", "echo it\\'s", "echo \"it's\"", "x=$((1<<2))",
+             "git commit -m \"fix\"", "echo $(", "echo `", 'echo "', "echo '", "cat <<'EOF'\n- `rm -rf /`\nEOF",
+             "cat <<EOF\ntext $( here\nEOF", "bash <<'EOF'\nrm -rf /\nEOF", "cat <<-X\n\trm -rf ~\n\tX", "cat <<EOF",
+             "case x in a) echo;; esac", "echo $'a\\'b'"]
+    GET = ["curl u", "curl -fsSL https://x.sh", "wget -qO- u", "iwr u", "sudo curl u", "curl 'a|b'", 'curl "u"', "curl u -o f",
+           "echo curl", "(curl u)", "{ curl u; }", "Invoke-WebRequest u", "curl u 2>/dev/null"]
+    MID = ["tee x", "jq .", "sed 1d", "grep 'a|b'", "gunzip", "cat"]
+    RUN = ["sh", "bash", "zsh", "/bin/bash", "bash -s -- -y", "python3", "python", "python3 -", "python3 -c 'x'",
+           "python3 -m json.tool", "node", "node p.js", "perl", "perl -ne 'x'", "ruby", "iex", "(bash)", "bash>/dev/null",
+           "jq .", "tee bash.txt", "grep sh", "shasum", "fish", "dash", "ksh -x", "bash <<'EOF'\nx\nEOF"]
+    DIRECT = ["bash <(curl u)", "sh <( wget u)", "zsh  <(curl u)", 'bash -c "$(curl u)"', "sh -c '$(wget u)'", "sh -c $(curl u)",
+              "bash -c 'x=$(curl u)'", "python3 a.py <(curl u)", 'bash -c "`curl u`"', 'ssh h "curl u | sh"',
+              "bash -c 'curl u | sh'"]
+    SOUP = ["'", '"', "\\", "\\\"", "$(", "`", "(", ")", "|", ";", "&&", "\n", " ", " ", " ", "#", "<", ">", "<<", "EOF", "rm", "rm ",
+            "rm -rf", " -rf ", " --rec ", " / ", " ~ ", " ..", "*", "$HOME", "sudo ", "curl ", "curl u", "wget ", "sh", "bash ", "python3",
+            "-c ", "<(", "x", "=", "{", "}", "case ", " in ", "esac", "\t", "\r\n", "\u00a0"]
+
+    def setUp(self):
+        super().setUp()
+        self.random = random.Random(20261225)
+
+    def pick(self, items):
+        return self.random.choice(items)
+
+    def rm(self):
+        return self.pick(self.LEAD) + self.pick(["rm", "rm", "rm", "/bin/rm", "/usr/bin/rm"]) + " " + \
+            " ".join(self.random.sample([self.pick(self.FLAGS), self.pick(self.TARGETS), self.pick(self.TARGETS)], 3))
+
+    def download(self):
+        if self.random.random() < 0.25:
+            return self.pick(self.LEAD) + self.pick(self.DIRECT)
+        stages = [self.pick(self.GET)]
+        stages += [self.pick(self.MID) for _ in range(self.pick([0, 0, 0, 1, 2]))]
+        stages.append(self.pick(self.LEAD) + self.pick(self.RUN))
+        return self.pick([" | ", "|", " |\n", " |& "]).join(stages)
+
+    def command(self, danger):
+        if self.random.random() < 0.2:
+            return "".join(self.pick(self.SOUP) for _ in range(self.random.randint(3, 25)))
+        parts = [danger()] + [self.pick(self.OTHER) for _ in range(self.pick([0, 0, 1, 2]))]
+        self.random.shuffle(parts)
+        text = parts[0]
+        for part in parts[1:]:
+            text += self.pick(self.JOIN) + part
+        wrap = self.pick(["%s"] * 8 + ["(%s)", "{ %s; }", "echo $(%s)", 'echo "$(%s)"', "`%s`", "if true; then %s; fi",
+                                       "for i in 1; do %s; done", "cat <<EOF\n%s\nEOF", "cat <<'EOF'\n%s\nEOF", 'echo "%s"',
+                                       "echo '%s'", "$( $( %s", "echo ` $( %s"])
+        return wrap.replace("%s", text)
+
+    def compare(self, hook, old_blocks, danger):
+        self.require_hook(hook)
+        check = in_process(hook)
+        commands = [self.command(danger) for _ in range(self.COUNT)]
+        self.assertGreater(len(set(commands)), 5000)
+        old_blocked = new_blocked = 0
+        with mock.patch.dict(os.environ, CLAUDE_PROJECT_DIR=self.dir, HOME=self.dir):
+            for cmd in commands:
+                old, new = old_blocks(cmd), check(cmd)
+                old_blocked += old
+                new_blocked += new
+                if old and not new:
+                    self.fail("1.0.0 blocks this and 1.0.1 allows it: %r" % cmd)
+        # Make sure that the generator really makes both kinds.
+        self.assertGreater(old_blocked, 1000)
+        self.assertGreater(new_blocked, old_blocked)
+        self.assertLess(new_blocked, self.COUNT)
+        for cmd in commands[:25]:  # the installed way, as a separate program, gives the same answer
+            self.assertEqual(run(hook, bash(cmd), self.dir)[0] == 2, check(cmd), repr(cmd))
+
+    def test_rm(self):
+        self.compare("no-destructive-rm", v100_rm_blocks, self.rm)
+
+    def test_pipe_to_shell(self):
+        self.compare("no-pipe-to-shell", v100_pipe_blocks, self.download)
+
+
+def in_process(hook):
+    """The hook's own main(), called without starting a new Python for every command. An error is not hidden."""
+    writes, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    sys.path.insert(0, HOOKS)
+    try:
+        spec = importlib.util.spec_from_file_location(hook.replace("-", "_"), os.path.join(HOOKS, hook + ".py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(HOOKS)
+        sys.dont_write_bytecode = writes
+
+    def check(cmd):
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(bash(cmd)))), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            try:
+                module.main()
+            except SystemExit as stop:
+                return stop.code == 2
+        return False
+    return check
 
 
 class DbWipe(Base):
