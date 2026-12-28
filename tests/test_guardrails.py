@@ -1,4 +1,5 @@
 """Run: python3 -m unittest discover -s tests -v   (from the kit folder). Standard library only."""
+import fnmatch
 import importlib.util
 import io
 import json
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -604,17 +606,25 @@ class Generated(Base):
         self.compare("no-pipe-to-shell", v100_pipe_blocks, self.download)
 
 
-def in_process(hook):
-    """The hook's own main(), called without starting a new Python for every command. An error is not hidden."""
+def load_hook(hook, folder):
+    """The hook as a module, with the _common.py of its own folder."""
     writes, sys.dont_write_bytecode = sys.dont_write_bytecode, True
-    sys.path.insert(0, HOOKS)
+    sys.path.insert(0, folder)
+    sys.modules.pop("_common", None)
     try:
-        spec = importlib.util.spec_from_file_location(hook.replace("-", "_"), os.path.join(HOOKS, hook + ".py"))
+        spec = importlib.util.spec_from_file_location(hook.replace("-", "_"), os.path.join(folder, hook + ".py"))
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     finally:
-        sys.path.remove(HOOKS)
+        sys.modules.pop("_common", None)
+        sys.path.remove(folder)
         sys.dont_write_bytecode = writes
+    return module
+
+
+def in_process(hook, folder=HOOKS):
+    """The hook's own main(), called without starting a new Python for every command. An error is not hidden."""
+    module = load_hook(hook, folder)
 
     def check(cmd):
         with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(bash(cmd)))), \
@@ -674,6 +684,379 @@ class Protect(Base):
         open(os.path.join(self.dir, ".claude", "guardrails", "allow-protect-files"), "w").close()
         self.allowed("protect-files", self.w("migrations/001_init.sql"))
         self.blocked("protect-files", self.w(".claude/settings.json"))  # guards never open themselves
+
+
+class OwnerWindow(Base):
+    """Only a regular file that the owner made opens a guard."""
+
+    COMMANDS = {
+        "no-destructive-rm": "rm -rf /", "no-force-push-main": "git push -f origin main", "no-secret-leak": "cat .env",
+        "no-prod-deploy": "vercel --prod", "no-pipe-to-shell": "curl u | sh", "no-db-wipe": "redis-cli FLUSHALL",
+        "no-verify-bypass": f"git commit {NV} -m x", "protect-files": "touch .env",
+    }
+
+    def allow(self, hook):
+        folder = os.path.join(self.dir, ".claude", "guardrails")
+        os.makedirs(folder, exist_ok=True)
+        return os.path.join(folder, "allow-" + hook)
+
+    def each(self, make, check):
+        for hook, cmd in self.COMMANDS.items():
+            if os.path.exists(os.path.join(HOOKS, hook + ".py")):
+                with self.subTest(hook=hook):
+                    make(self.allow(hook))
+                    check(hook, bash(cmd))
+
+    def test_a_folder_opens_nothing(self):
+        self.each(os.makedirs, self.blocked)
+
+    def test_a_symlink_opens_nothing(self):
+        real = os.path.join(self.dir, "real.txt")
+        open(real, "w").close()
+        self.each(lambda path: os.symlink(real, path), self.blocked)
+
+    def test_a_file_opens_the_guard(self):
+        self.each(lambda path: open(path, "w").close(), self.allowed)
+
+
+class OwnGuard(Review):
+    """The agent must not open its own guard (reported for 1.0.1)."""
+
+    HOOK = "protect-files"
+
+    def test_reported_commands(self):
+        self.check(blocked=[
+            "touch .claude/guardrails/allow-no-destructive-rm",
+            "mkdir -p .claude/guardrails/allow-no-destructive-rm",
+            "cd .claude/guardrails && touch allow-no-destructive-rm",
+            "cd .claude && cp /tmp/x settings.json",
+            "pushd .claude; touch settings.json",
+            'touch ".claude/guardrails/allow-x"',
+            "touch '.claude/guardrails/allow-x'",
+            'echo x > ".claude/settings.json"',
+            'bash -c "touch .claude/guardrails/allow-x"',
+            "sh -c 'touch .claude/guardrails/allow-x'",
+            'zsh -c "touch .claude/guardrails/allow-x"',
+            'env bash -c "touch .claude/guardrails/allow-x"',
+            'sudo -E sh -c "touch .claude/guardrails/allow-x"',
+            'command bash -c "touch .claude/guardrails/allow-x"',
+            'env touch ".claude/guardrails/allow-x"',
+            "command touch .claude/guardrails/allow-x",
+            "cp -t .claude x/settings.json",
+            "rsync x .claude/settings.json",
+            "unlink .claude/settings.json",
+            "ln -s .claude c && touch c/settings.json",
+            "mv .claude c2",
+            "rm -rf .claude",
+            "find .claude -name x -exec touch {} +",
+            "find .claude -delete",
+            "python3 -c \"open('.claude/settings.json','w')\"",
+            "node -e \"require('fs').writeFileSync('.claude/settings.json','')\"",
+            "perl -e \"open(F,'>.claude/settings.json')\"",
+            "ruby -e \"File.write('.claude/settings.json','')\"",
+        ])
+
+    def test_still_allowed(self):
+        self.check(allowed=[
+            "cat .claude/settings.json", "ls .claude", "grep x .claude/settings.json", "cp .claude/settings.json /tmp/b",
+            "mkdir -p build/x", "cd src && touch settings.json", 'git commit -m "touch .claude/guardrails/allow-x"',
+            'echo "rm -rf .claude"', "mkdir -p .claude/agents", "touch .claude/agents/a.md", "cd app && cp a b",
+            'cp ".claude/settings.json" /tmp/b', "cd .claude && cp settings.json /tmp/b", "cp -r .claude /tmp/b",
+            "rsync -a .claude/ /tmp/b/", "install .claude/settings.json /tmp/b", "cp -t /tmp .claude/settings.json",
+            "find .claude -name '*.json'", "find .claude -type f -exec cat {} +", "find .claude -exec cp {} /tmp \\;",
+            "find . -name '*.pyc' -delete", "find . -name node_modules -exec rm -rf {} +", "find . -type d -empty -delete",
+            "find . -not -path './.claude/*' -name '*.log' -delete",
+            "python3 -c 'print(1)'", "python3 -m json.tool .claude/settings.json", "python3 x.py -c .claude/settings.json",
+            "python3 -c \"open('.claude/agents/a.md','w')\"", "rm -rf ./build", "rm -rf *", "mv a b", "cp -r a/. .",
+            "cat .claude/settings.json > /tmp/x 2>&1", "echo x 2>&1", "git status > /dev/null", "chmod +x run.sh",
+            "cat > NOTES.md <<'EOF'\nrun `touch .claude/settings.json` by hand\nx > \"y\"\nEOF",
+            HD % "docs: never `rm -rf .claude`", 'cd "$X" && touch notes.txt', 'touch "$X/settings.json"',
+            "(cd .claude && ls); touch settings.json", "echo $(cd .claude && ls) && touch settings.json",
+            "cd .claude; cd ..; touch settings.json", "cd .claude && cd - && touch settings.json",
+            "pushd .claude; popd; touch settings.json", "ln -s src c && touch c/settings.json",
+            "sed -i 's/a/.env/' notes.txt", "sed -n 's/x/y/p' .claude/settings.json", "command -v touch .claude/settings.json",
+        ])
+
+    def test_folders(self):
+        d = self.dir
+        self.check(blocked=[
+            f"cd {d}/.claude && touch settings.json", 'cd "$CLAUDE_PROJECT_DIR/.claude" && touch settings.json',
+            "cd ${CLAUDE_PROJECT_DIR}/.claude && touch settings.json", "cd ~/.claude && touch settings.json",
+            "cd; touch .claude/settings.json", 'cd "$HOME"/.claude; echo x >settings.json', "cd src && touch ../.claude/settings.json",
+            "cd .claude; cd guardrails; touch allow-x", "(cd .claude && touch settings.json)", "(cd .claude; rm settings.json) > log",
+            "echo $(cd .claude && touch settings.json)", "echo `cd .claude && touch settings.json`",
+            "cd .claude && echo `touch settings.json`", "cd .claude && (cd ..; ls) && touch settings.json",
+            "if cd .claude; then touch settings.json; fi", "{ cd .claude; touch settings.json; }", "cd .claude &&\ntouch settings.json",
+            "cd src; pushd ../.claude >/dev/null; touch settings.json", "cd -- .claude && touch settings.json",
+            "cd .claude && cat x | tee settings.json", "cd .claude && rm *", "cd .claude && bash -c 'touch settings.json'",
+            "cd .claude && python3 -c \"open('settings.json','w')\"", "cd .claude && mkdir -p guardrails/allow-x",
+        ])
+
+    def test_unknown_folder(self):
+        self.check(blocked=[
+            'cd "$X" && touch settings.json', 'cd "$X" && touch "settings.local.json"', 'cd "$X"; echo x > guardrails.json',
+            'cd "$(cat p)" && touch allow-no-db-wipe', 'cd "$X" && cp /tmp/a settings.json', 'cd "$X" && cp /tmp/settings.json .',
+            'touch "$X/.claude/settings.json"', 'touch "$(pwd)/.claude/settings.json"', 'cd "$X/.claude" && touch settings.json',
+        ], allowed=['cd "$X" && touch a.json', 'cd "$X" && cat settings.json', 'cd "$X" && cp settings.json /tmp/b',
+                    'cd "$X" && cd app && touch settings.json'])
+
+    def test_redirects(self):
+        self.check(blocked=[
+            "> '.claude/settings.json'", 'echo x >> ".claude/settings.json"', 'echo x >| ".claude/settings.json"',
+            'echo x &> ".claude/settings.json"', 'echo x >".claude"/settings.json', "echo x > .cl\"aude\"/settings.json",
+            'echo x 2> ".claude/settings.json"', 'cat <<\'EOF\' > ".claude/settings.json"\n{}\nEOF',
+            '{ echo a; echo b; } > ".claude/settings.json"', '(echo a) > ".claude/settings.json"',
+            'cat <<EOF\n$(touch ".claude/settings.json")\nEOF', 'echo x | tee ".claude/settings.json"',
+            "echo x > ~/.claude/settings.json", 'echo x > "$HOME/.claude/settings.json"',
+        ], allowed=['echo "x > .claude/settings.json"', 'cat < ".claude/settings.json"', 'cat <<< ".claude/settings.json"',
+                    "cat <<'EOF'\n$(touch \".claude/settings.json\")\nEOF"])
+
+    def test_other_writers(self):
+        self.check(blocked=[
+            "rmdir .claude/guardrails", "rsync -a x/ .claude/", "cp -r x/.claude .", "cp -r x/. .claude", "cp -r x .claude",
+            "mv x/settings.json .claude/", "mv hooks .claude/", "cp --target-directory=.claude x/settings.json",
+            "cp x/settings.json .claude", "cp -rt .claude x/settings.json", "cp x '.claude/settings.json' -v",
+            'ln -sf /tmp/x ".claude/settings.json"', "ln -s ../.claude/guardrails src/g; touch src/g/allow-x",
+            "ln -s .claude c; cd c; touch settings.json", 'dd if=/dev/zero of=".claude/settings.json"',
+            "dd of=.claude/settings.json", 'truncate -s 0 ".claude/settings.json"', "sed -Ei 's/a/b/' \".claude/settings.json\"",
+            "sed -i -e 's/a/b/' '.claude/settings.json'", "perl -pi -e 's/a/b/' \".claude/settings.json\"",
+            'chmod -R 000 ".claude"', "chmod 000 .claude", "rm -rf .claude/*", "rm -rf .cl*", "rm .claude/settings.{json,bak}",
+            'rm -rf "$CLAUDE_PROJECT_DIR"', "rm -rf ~", "/bin/rm -rf '.claude/hooks'", "nice touch '.claude/settings.json'",
+            "timeout 5 touch '.claude/settings.json'", "echo x | xargs touch '.claude/settings.json'",
+            "eval 'touch .claude/settings.json'", "eval cd .claude; touch settings.json", "bash <<'EOF'\ntouch \".claude/settings.json\"\nEOF",
+            "bash <<< 'touch .claude/settings.json'", "bash -o pipefail -c 'rm -rf .claude'", "bash -c \"bash -c 'rm -rf .claude'\"",
+            "F=.claude/settings.json; echo x > \"$F\"", "export D=.claude; rm -rf $D",
+            "for f in .claude/settings.json b; do rm \"$f\"; done", "touch '.env'", 'rm "app/.env.local"',
+        ])
+
+    def test_find(self):
+        self.check(blocked=[
+            "find . -delete", "find . -name settings.json -delete", "find . -name '*.json' -exec rm {} \\;",
+            "find . -path './.claude/*' -delete", "find .claude -exec sh -c 'rm \"$1\"' _ {} \\;", "find .claude -exec rm -rf {} +",
+            "find .claude -exec sed -i s/a/b/ {} +", "find src -exec cp {} .claude/settings.json \\;", "cd .claude && find . -delete",
+            "find .claude -type f -execdir chmod 000 {} +",
+        ])
+
+    def test_program_text(self):
+        self.check(blocked=[
+            "python3 -c \"import shutil; shutil.rmtree('.claude')\"", "python3 -Ic \"open('.claude/settings.json','w')\"",
+            "python3 -W ignore -c \"open('.claude/settings.json','w')\"", "sudo python3.12 -c \"open('.claude/hooks/x.py','w')\"",
+            "node --eval \"fs.rmSync('.claude/guardrails/x')\"", "node -pe \"fs.rmSync('.claude/hooks/x')\"",
+            "perl -we 'unlink \".claude/settings.json\"'", "ruby -rjson -e 'File.delete(\".claude/settings.json\")'",
+            "python3 <<'EOF'\nopen('.claude/settings.json','w')\nEOF", "python3 - <<'EOF'\nopen('.claude/settings.json','w')\nEOF",
+            "python3 -c \"import os; os.remove(os.path.join('.claude', 'settings.json'))\"",
+            "python3 -c \"import os; open(os.environ['HOME'] + '/.claude/settings.json','w')\"",
+        ])
+
+    def test_the_folder_from_an_earlier_command(self):
+        self.require_hook(self.HOOK)
+        inside = os.path.join(self.dir, ".claude")
+        src = os.path.join(self.dir, "src")
+        for cwd, cmd, want in [
+            (inside, "touch settings.json", 2), (inside, "touch notes.txt", 0), (inside, "cat settings.json", 0),
+            (os.path.join(inside, "guardrails"), "mkdir allow-x", 2), (src, "touch settings.json", 0),
+            (src, "touch ../.claude/settings.json", 2), (src, "touch '../.claude/settings.json'", 2),
+            (src, "rm -rf ../.claude", 2), (src, "touch .claude/settings.json", 2),
+        ]:
+            with self.subTest(cwd=cwd, cmd=cmd):
+                code, _, err = run(self.HOOK, dict(bash(cmd), cwd=cwd), self.dir)
+                self.assertEqual(code, want, err)
+        for cwd, path, want in [(inside, "settings.json", 2), (src, "settings.json", 0), (src, "../.claude/settings.json", 2),
+                                (inside, "agents/a.md", 0), (self.dir, ".claude/settings.json", 2)]:
+            with self.subTest(cwd=cwd, path=path):
+                event = {"tool_name": "Write", "tool_input": {"file_path": path, "content": "x"}, "cwd": cwd}
+                self.assertEqual(run(self.HOOK, event, self.dir)[0], want)
+
+    def test_a_link_from_an_earlier_command(self):
+        self.require_hook(self.HOOK)
+        os.makedirs(os.path.join(self.dir, ".claude"))
+        os.symlink(".claude", os.path.join(self.dir, "c"))
+        self.blocked(self.HOOK, bash("touch c/settings.json"))
+        self.blocked(self.HOOK, bash("cd c && touch settings.json"))
+        self.blocked(self.HOOK, {"tool_name": "Write", "tool_input": {"file_path": os.path.join(self.dir, "c", "settings.json")}})
+        self.allowed(self.HOOK, bash("rm c"))
+
+    def test_a_copy_into_the_folder(self):
+        self.require_hook(self.HOOK)
+        os.makedirs(os.path.join(self.dir, ".claude"))
+        self.allowed(self.HOOK, bash("cp -r skills .claude/"))
+        self.allowed(self.HOOK, bash("cp notes.md .claude"))
+        self.blocked(self.HOOK, bash("cp -r hooks .claude/"))
+        self.blocked(self.HOOK, bash("cp x/settings.json .claude"))
+
+    def test_the_open_window_does_not_open_the_guards(self):
+        self.require_hook(self.HOOK)
+        os.makedirs(os.path.join(self.dir, ".claude", "guardrails"))
+        open(os.path.join(self.dir, ".claude", "guardrails", "allow-protect-files"), "w").close()
+        self.allowed(self.HOOK, bash('touch ".env"'))
+        self.blocked(self.HOOK, bash('touch ".claude/settings.json"'))
+        self.blocked(self.HOOK, bash("rm -rf .claude"))
+
+
+# --- The check of version 1.0.1 for protect-files, copied without changes to its rules ------------------------
+
+V101_GUARD = [".claude/settings.json", ".claude/settings.local.json", ".claude/guardrails.json",
+              ".claude/guardrails/*", ".claude/guardrails/**", ".claude/hooks/*", ".claude/hooks/**"]
+V101_ALWAYS = [".env", ".env.*", "*/.env", "*/.env.*", ".git/*", ".git/**", "*/.git/*",
+               "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "poetry.lock", "Cargo.lock"] + V101_GUARD
+V101_SAFE = re.compile(r"\.env\.(?:example|sample|template|dist)$")
+V101_WRITERS = re.compile(
+    r"^(?:sudo\s+)?(?:rm|mv|cp|tee|truncate|chmod|chown|ln|touch|install|sed\s+-i|perl\s+-p?i|dd)\b")
+
+
+def v101_rel(path, root):
+    p = os.path.abspath(os.path.join(root, os.path.expanduser(path)))
+    home_claude = os.path.join(os.path.expanduser("~"), ".claude")
+    if p == home_claude or p.startswith(home_claude + os.sep):
+        return os.path.join(".claude", os.path.relpath(p, home_claude))
+    r = os.path.relpath(p, root)
+    return p if r.startswith("..") else r
+
+
+def v101_protect_blocks(cmd, root):
+    targets = []
+    for seg in v100_segments(cmd):
+        targets += re.findall(r">>?\s*([^\s>]+)", seg)
+        if V101_WRITERS.match(seg):
+            targets += [w for w in seg.split()[1:] if w and not w.startswith("-") and not w.startswith(">")]
+    for t in targets:
+        if not t or t.startswith("/dev/"):
+            continue
+        r = v101_rel(t, root)
+        if V101_SAFE.search(r):
+            continue
+        name = os.path.basename(r)
+        if any(fnmatch.fnmatch(r, g) or ("/" not in g and fnmatch.fnmatch(name, g)) for g in V101_ALWAYS):
+            return True
+    return False
+
+
+class V101Parity(Base):
+    """What 1.0.1 blocked is still blocked. The only change: a copy from a guard file is a read."""
+
+    TARGETS = [".env", "app/.env.local", ".git/config", "yarn.lock", ".claude/settings.json", "./.claude/settings.local.json",
+               ".claude/guardrails.json", ".claude/guardrails/allow-x", ".claude/hooks/a/b.py", "~/.claude/settings.json"]
+    FORMS = ["rm %s", "rm -f a %s b", "touch %s", "mv %s b", "mv a %s", "cp a %s", "sudo cp a %s", "echo x > %s", "echo x >>%s",
+             "tee %s < a", "truncate -s 0 %s", "chmod 600 %s", "chown me %s", "ln -s a %s", "ln -s %s a", "install a %s",
+             "sed -i s/a/b/ %s", "sed -i '' s/a/b/ %s", "perl -pi -e x %s", "cat a | sudo tee %s", "cd src && touch %s",
+             "cp a %s 2>/dev/null", "cp a %s # note", "cp a %s; ls", "cat <<'EOF'\nrm %s\nEOF", "cat <<'EOF' > %s\nx\nEOF",
+             "bash <<'EOF'\ntouch %s\nEOF", 'echo "a" > %s && echo "b"', "ls && rm %s || true", "echo 'unclosed\nrm %s",
+             "x=1\ntouch %s\n", "cp a b %s", "cp -t %s a", "echo x 2> %s"]
+    OTHER = ["rm build.log", "touch a", "cp .env.example b", "echo hi > out.txt", "cat .env.example", "ls", "echo x > /dev/null",
+             "mv a b", "rm .env.sample", "cp a ../b"]
+    READS = ["cp .claude/settings.json /tmp/b", "sudo cp .claude/guardrails.json b", "install .claude/hooks/a.py /tmp/a.py",
+             "cp .claude/settings.json .claude/guardrails.json /tmp/"]
+
+    def test_old_and_new_answers(self):
+        self.require_hook("protect-files")
+        check = in_process("protect-files")
+        commands = [form % t for form in self.FORMS for t in self.TARGETS] + self.OTHER
+        self.assertGreaterEqual(len(set(commands)), 300)
+        old_blocked = 0
+        with mock.patch.dict(os.environ, CLAUDE_PROJECT_DIR=self.dir, HOME=self.dir):
+            for cmd in commands:
+                old = v101_protect_blocks(cmd, self.dir)
+                old_blocked += old
+                if old:
+                    with self.subTest(cmd=cmd):
+                        self.assertTrue(check(cmd), "1.0.1 blocks this and 1.0.2 allows it")
+            for cmd in self.OTHER:
+                with self.subTest(cmd=cmd):
+                    self.assertFalse(v101_protect_blocks(cmd, self.dir))
+                    self.assertFalse(check(cmd))
+            for cmd in self.READS:
+                with self.subTest(cmd=cmd):
+                    self.assertTrue(v101_protect_blocks(cmd, self.dir))
+                    self.assertFalse(check(cmd))
+        self.assertGreater(old_blocked, 250)
+
+    def test_a_copy_from_another_protected_file_is_still_blocked(self):
+        for cmd in ["cp .env /tmp/b", "cp yarn.lock /tmp/b", "ln .claude/settings.json b"]:
+            self.blocked("protect-files", bash(cmd))
+
+    def test_random_text_does_not_break_the_reader(self):
+        """The hook goes on with the old check after an error in the new reader. Here an error must be seen."""
+        self.require_hook("protect-files")
+        module = load_hook("protect-files", HOOKS)
+        rnd = random.Random(20261228)
+        pieces = Generated.SOUP + ["cd ", ".claude", "/settings.json", "touch ", "cp ", "-t ", "find ", "-exec ", "{} ", "\\;", "+ ",
+                                   "ln -s ", "bash -c ", "$X", "${", "}", "{a,b}", "X=", "for f in ", "eval ", "mv ", "../", "[", "?",
+                                   "python3 -c ", "-", "--", "popd", "pushd ", "<<<", "&>", "sed -i ", "\0", "\ud800", "\ue003"]
+        with mock.patch.dict(os.environ, CLAUDE_PROJECT_DIR=self.dir, HOME=self.dir), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            for _ in range(4000):
+                cmd = "".join(rnd.choice(pieces) for _ in range(rnd.randint(3, 25)))
+                with self.subTest(cmd=cmd):
+                    try:
+                        module.Guard(bash(cmd)).run(cmd)
+                    except SystemExit as stop:
+                        self.assertEqual(stop.code, 2)
+
+
+class ProtectSpeed(Base):
+    HOOK = "protect-files"
+
+    def took(self, cmd, want):
+        """Time of the check itself, without the start of Python. The best of five runs."""
+        self.require_hook(self.HOOK)
+        check = in_process(self.HOOK)
+        best = None
+        with mock.patch.dict(os.environ, CLAUDE_PROJECT_DIR=self.dir, HOME=self.dir):
+            for _ in range(5):
+                start = time.perf_counter()
+                answer = check(cmd)
+                now = time.perf_counter() - start
+                best = now if best is None else min(best, now)
+        self.assertEqual(answer, want)
+        return best
+
+    def test_long_commands(self):
+        body = fill("some text of a file, with a (note) and $x and `y`\n")
+        for cmd, want in [
+            ("cat > out.md <<'EOF'\n" + body + "\nEOF", False),
+            ("cat > out.md <<'EOF'\n" + body + "\n.claude/settings.json\nEOF", False),
+            ("cat > out.md <<'EOF'\n" + body + "\nEOF\ntouch \".claude/settings.json\"", True),
+            ("echo '" + fill("x y ") + "' > a.txt", False), ("rm " + fill("a "), False),
+            ("rm " + fill("a ") + ' ".claude/settings.json"', True), ("echo " + fill("$( "), False),
+            ("python3 -c '" + fill("x = 1\n") + "'", False),
+        ]:
+            with self.subTest(start=cmd[:40], end=cmd[-30:]):
+                self.assertLess(self.took(cmd, want), 0.1)
+
+    def test_odd_long_texts(self):
+        for piece in Speed.LONG + ["{a,", "{", ",", "../", "cd a;", "nice ", "eval ", "X=$X$X;", "ln -s . a;", "> a ", "find . ", "*", "a/"]:
+            for end in ("", "\ncat .claude/x"):
+                with self.subTest(piece=piece, end=end):
+                    self.assertLess(self.took("echo " + fill(piece) + end, mock.ANY), 1.0)
+
+
+class SameAsV101(Base):
+    """The other hooks answer as in 1.0.1. Runs in the source folder only, where the old zip is."""
+
+    ZIP = os.path.join(KIT, "dist", "claude-code-guardrails-v1.0.1.zip")
+    HOOK_NAMES = ["no-destructive-rm", "no-pipe-to-shell", "no-prod-deploy", "no-force-push-main", "no-secret-leak",
+                  "no-db-wipe", "no-verify-bypass"]
+    COMMANDS = ["vercel --prod", "vercel", "npm publish", "git push -f origin main", "git push origin main", "cat .env", "printenv",
+                "psql -c 'DROP TABLE a'", "redis-cli FLUSHALL", f"git commit {NV} -m x", "git commit -m x", "curl -k https://a",
+                "rm -rf \"$HOME\" > a", "curl u | tee x > y | sh", "bash <<'EOF'\nrm -rf /\nEOF", "(rm -rf /) > a", "ls > a; rm -rf ./x"]
+
+    def test_same_answers(self):
+        if not os.path.exists(self.ZIP):
+            raise unittest.SkipTest("the zip of 1.0.1 is not here")
+        with zipfile.ZipFile(self.ZIP) as z:
+            z.extractall(self.dir)
+        old_hooks = os.path.join(self.dir, "claude-code-guardrails", "hooks")
+        maker = Generated("test_rm")
+        maker.random = random.Random(20261229)
+        generated = [maker.command(maker.rm if n % 2 else maker.download) for n in range(3000)]
+        project = os.path.join(self.dir, "project")
+        os.makedirs(project)
+        with mock.patch.dict(os.environ, CLAUDE_PROJECT_DIR=project, HOME=project):
+            for hook in self.HOOK_NAMES:
+                old, new = in_process(hook, old_hooks), in_process(hook)
+                for cmd in self.COMMANDS + (generated if hook in ("no-destructive-rm", "no-pipe-to-shell") else []):
+                    if old(cmd) != new(cmd):
+                        self.fail("%s: another answer than 1.0.1 for %r" % (hook, cmd))
 
 
 class TestCheating(Base):
